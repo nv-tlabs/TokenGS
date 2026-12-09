@@ -4,9 +4,10 @@ import torch
 from gsplat.rendering import rasterization
 
 from tokengs.models.input_types import ModelInputDecoder, Reconstruction, split_data
-from tokengs.models.losses import project_gaussian_means2d
+from tokengs.models.losses import compute_visibility_loss_from_means2d
 from tokengs.models.tokengs import TokenGS
 from tokengs.options import Options
+from tokengs.rendering.gs import GaussianRenderer
 
 
 class FakeRenderer:
@@ -24,13 +25,15 @@ class FakeRenderer:
             }
         )
         B, V = cam_view.shape[:2]
-        N = gaussians.shape[1]
         H, W = self.img_size
         base = gaussians[..., 0].mean(dim=1).view(B, 1, 1, 1, 1)
         images = torch.zeros(B, V, 3, H, W, dtype=gaussians.dtype, device=gaussians.device) + base
         alphas = torch.ones(B, V, 1, H, W, dtype=gaussians.dtype, device=gaussians.device) * torch.sigmoid(base)
         depths = torch.ones(B, V, 1, H, W, dtype=gaussians.dtype, device=gaussians.device)
-        means2d = torch.zeros(B, V, N, 2, dtype=gaussians.dtype, device=gaussians.device)
+        # Keep centers outside the image so visibility has a nonzero gradient.
+        # Per-view intrinsics preserve view identity when MoG slices the batch.
+        means2d = gaussians[:, None, :, :2] + intrinsics[:, :, None, 2:]
+        means2d = means2d + gaussians.new_tensor([2 * W, 2 * H])
         return {
             "images_pred": images,
             "alphas_pred": alphas,
@@ -202,9 +205,11 @@ class TestTokenGSContracts(unittest.TestCase):
         batch = make_batch(batch_size=2, target_views=2)
         batch["has_mask"] = torch.tensor([True, False])
         batch["intrinsics"] = torch.tensor([20.0, 20.0, 0.0, 0.0]).view(1, 1, 4).repeat(2, 2, 1)
+        batch["intrinsics"][:, 1, 2:] = 1.0
 
         model.opt.mean_of_grads = "none"
         out_normal = model(batch)
+        self.assertGreater(float(out_normal["loss_visibility"]), 0.0)
         out_normal["loss"].backward()
         normal_grads = {
             name: param.grad.detach().clone()
@@ -240,12 +245,17 @@ class TestTokenGSContracts(unittest.TestCase):
 
         batch_size, num_views = batch["images_output"].shape[:2]
         effective_view_chunk_size = view_chunk_size if view_chunk_size is not None else (num_views if mode == "per-scene" else 1)
-        expected_calls = (
-            (batch_size + scene_chunk_size - 1) // scene_chunk_size
-            * ((num_views + effective_view_chunk_size - 1) // effective_view_chunk_size)
-        )
+        scene_chunks = (batch_size + scene_chunk_size - 1) // scene_chunk_size
+        view_chunks = (num_views + effective_view_chunk_size - 1) // effective_view_chunk_size
+        # Visibility takes the minimum over all views, so it gets one separate
+        # all-view render per scene chunk after the chunked image-loss renders.
+        expected_calls = scene_chunks * (view_chunks + 1)
         self.assertEqual(len(model.gs.calls), expected_calls)
-        self.assertTrue(all(call["cam_view"].shape[1] <= effective_view_chunk_size for call in model.gs.calls))
+        for start in range(0, expected_calls, view_chunks + 1):
+            image_calls = model.gs.calls[start:start + view_chunks]
+            visibility_call = model.gs.calls[start + view_chunks]
+            self.assertTrue(all(call["cam_view"].shape[1] <= effective_view_chunk_size for call in image_calls))
+            self.assertEqual(visibility_call["cam_view"].shape[1], num_views)
         self.assertTrue(all(call["gaussians"].shape[0] <= scene_chunk_size for call in model.gs.calls))
 
         self.assertEqual(set(mean_grads.keys()), set(normal_grads.keys()))
@@ -273,11 +283,38 @@ class TestTokenGSContracts(unittest.TestCase):
             lambda_lpips=0.3,
         )
 
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for gsplat projection comparison")
-    def test_project_gaussian_means2d_matches_gsplat_for_rendered_gaussians(self):
+    def test_visibility_uses_best_view_per_gaussian_and_preserves_gradient(self):
+        opt = Options(visibility_distance_threshold=0.0)
+        means2d = torch.tensor(
+            [[[[8.0, 4.0], [20.0, 4.0], [-4.0, 4.0]],
+              [[24.0, 4.0], [24.0, 4.0], [8.0, 10.0]]]],
+            requires_grad=True,
+        )
+        loss = compute_visibility_loss_from_means2d(opt, (8, 16), means2d)
+        # First Gaussian is visible in one view; the other two have minimum
+        # normalized distances 0.5, even though their other views are worse.
+        torch.testing.assert_close(loss, torch.tensor([1.0 / 3]))
+        loss.sum().backward()
+        expected_grad = torch.zeros_like(means2d)
+        expected_grad[0, 0, 1, 0] = 1.0 / 24
+        expected_grad[0, 0, 2, 0] = -1.0 / 24
+        torch.testing.assert_close(means2d.grad, expected_grad)
+
+    def test_visibility_sanitizes_nonfinite_centers_and_caps_distance(self):
+        opt = Options(visibility_distance_threshold=0.75)
+        means2d = torch.tensor([[[[float("nan"), 4.0],
+                                  [float("inf"), 4.0],
+                                  [float("-inf"), 4.0]]]], requires_grad=True)
+        loss = compute_visibility_loss_from_means2d(opt, (8, 16), means2d)
+        torch.testing.assert_close(loss, torch.tensor([0.5]))
+        loss.sum().backward()
+        self.assertTrue(torch.isfinite(means2d.grad).all())
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for gsplat renderer contract")
+    def test_renderer_exposes_gsplat_centers_to_visibility_loss(self):
         device = torch.device("cuda")
         means = torch.tensor(
-            [[[0.0, 0.0, 2.0], [1.0, 0.25, 2.0], [-0.5, 0.5, 3.0]]],
+            [[[0.0, 0.0, 2.0], [2.5, 0.25, 2.0], [-0.5, 0.5, 3.0]]],
             device=device,
             requires_grad=True,
         )
@@ -290,60 +327,31 @@ class TestTokenGSContracts(unittest.TestCase):
         Ks = torch.tensor([[[[4.0, 0.0, 4.0], [0.0, 4.0, 4.0], [0.0, 0.0, 1.0]]]], device=device)
 
         _, _, info = rasterization(
-            means=means,
-            quats=quats,
-            scales=scales,
-            opacities=opacities,
-            colors=colors,
-            viewmats=viewmats,
-            Ks=Ks,
+            means=means[0],
+            quats=quats[0],
+            scales=scales[0],
+            opacities=opacities[0],
+            colors=colors[0],
+            viewmats=viewmats[0],
+            Ks=Ks[0],
             width=8,
             height=8,
             packed=False,
             render_mode="RGB",
         )
 
-        projected = project_gaussian_means2d(means, viewmats.transpose(-1, -2), intrinsics)
-        rendered = info["means2d"]
-        rendered_mask = (info["radii"][..., 0] > 0) & (info["radii"][..., 1] > 0)
-        torch.testing.assert_close(projected[rendered_mask], rendered[rendered_mask], atol=1e-5, rtol=1e-5)
-
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for gsplat projection comparison")
-    def test_project_gaussian_means2d_regularizes_culled_gaussians(self):
-        device = torch.device("cuda")
-        means = torch.tensor([[[8.0, 0.0, 2.0]]], device=device, requires_grad=True)
-        quats = torch.tensor([[[1.0, 0.0, 0.0, 0.0]]], device=device)
-        scales = torch.ones(1, 1, 3, device=device) * 0.05
-        opacities = torch.ones(1, 1, device=device)
-        colors = torch.ones(1, 1, 3, device=device)
-        viewmats = torch.eye(4, device=device).view(1, 1, 4, 4)
-        intrinsics = torch.tensor([[[4.0, 4.0, 4.0, 4.0]]], device=device)
-        Ks = torch.tensor([[[[4.0, 0.0, 4.0], [0.0, 4.0, 4.0], [0.0, 0.0, 1.0]]]], device=device)
-
-        _, _, info = rasterization(
-            means=means,
-            quats=quats,
-            scales=scales,
-            opacities=opacities,
-            colors=colors,
-            viewmats=viewmats,
-            Ks=Ks,
-            width=8,
-            height=8,
-            packed=False,
-            render_mode="RGB",
+        gaussians = torch.cat((means, opacities[..., None], scales, quats, colors), dim=-1)
+        opt = Options(img_size=(8, 8), visibility_distance_threshold=0.0)
+        rendered = GaussianRenderer(opt).render(
+            gaussians, viewmats.transpose(-1, -2), intrinsics=intrinsics,
         )
-
-        projected = project_gaussian_means2d(means, viewmats.transpose(-1, -2), intrinsics)
-        self.assertEqual(int(info["radii"][0, 0, 0, 0]), 0)
-        torch.testing.assert_close(projected.detach(), torch.tensor([[[[20.0, 4.0]]]], device=device))
-
-        torch.nan_to_num(info["means2d"], nan=0.0, posinf=1e6, neginf=-1e6).sum().backward(retain_graph=True)
-        torch.testing.assert_close(means.grad, torch.zeros_like(means.grad))
-        means.grad.zero_()
-
-        projected[..., 0].sum().backward()
-        self.assertNotEqual(float(means.grad[0, 0, 0]), 0.0)
+        self.assertEqual(rendered["means2d_pred"].shape, (1, 1, 3, 2))
+        torch.testing.assert_close(rendered["means2d_pred"], info["means2d"][None])
+        loss = compute_visibility_loss_from_means2d(opt, opt.img_size, rendered["means2d_pred"])
+        self.assertGreater(float(loss), 0.0)
+        gradient = torch.autograd.grad(loss.sum(), means)[0]
+        self.assertTrue(torch.isfinite(gradient).all())
+        self.assertGreater(float(gradient[0, 1, 0]), 0.0)
 
 
 if __name__ == "__main__":

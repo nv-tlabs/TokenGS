@@ -422,4 +422,28 @@ config_doc["finetune_dl3dv_kubric_dyn_v3"] = (
 )
 config_defaults["finetune_dl3dv_kubric_dyn_v3"] = _kubric_dyn_release
 
+# Inference architecture from the 8-view, 512x896 demo checkpoint. Its training
+# image loss was L2 + 0.5 LPIPS; stitching uses an L1/SSIM objective.
+config_doc["stitch_tokengspp_8view"] = (
+    "TokenGS++ 8-view demo checkpoint for joint scene-latent stitching. "
+    "Uses pointmap normalization and an image-only L1/SSIM objective."
+)
+config_defaults["stitch_tokengspp_8view"] = Options(
+    evaluating=True,
+    img_size=(512, 896),
+    data_mode=(("dl3dv_scaled_1.0", 6),),
+    num_input_views=8,
+    num_views=12,
+    num_gs_tokens=4096,
+    batch_size=1,
+    random_reflect=False,
+    use_input_supervision=False,
+    ttt_mode="scene-latent-tuning",
+    ttt_lr=1e-2,
+    ttt_n_steps=50,
+    lambda_visibility=0.0,
+    **_SSIM_LOSS,
+    **{**_LATENT_D12_ARCH, "camera_scale_method": "pointmap"},
+)
+
 AllConfigs = tyro.extras.subcommand_type_from_defaults(config_defaults, config_doc)

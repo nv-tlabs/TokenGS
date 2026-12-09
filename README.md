@@ -6,12 +6,13 @@
 Jiawei Ren*, Michal Tyszkiewicz*, Jiahui Huang†, Zan Gojcic† <br>
 \* indicates equal contribution, † indicates equal advising
 
-[**Paper**](https://arxiv.org/abs/2604.15239) · [**Project Page**](https://research.nvidia.com/labs/toronto-ai/tokengs/) · [**HuggingFace**](https://huggingface.co/jiaweir/tokengs)
+[**Paper**](https://arxiv.org/abs/2604.15239) · [**TokenGS Project Page**](https://research.nvidia.com/labs/toronto-ai/tokengs/) · [**TokenGS++ Project Page**](https://jiawei-ren.github.io/tokengspp/) · [**HuggingFace**](https://huggingface.co/jiaweir/tokengs)
 
 TokenGS predicts 3D Gaussians with a self-supervised rendering objective. An encoder–decoder stacks learnable Gaussian tokens so the number of primitives is not tied to image resolution or view count.
 
 ## News
 
+- **2026.12.9:** The [TokenGS++ release note](release_tokengspp.md) expands the documentation for the June latent-bottleneck models and introduces multi-chunk stitching for large scenes. Check out the [TokenGS++ project page](https://jiawei-ren.github.io/tokengspp/).
 - **2026.6.3:** Model improvement release: Latent bottleneck models, Scene-latent tuning, and Mean-of-gradients training. See the [release_2026.6](release_2026.6.md) note and [checkpoints_26.06 weights](https://huggingface.co/jiaweir/tokengs/tree/main/checkpoints_26.06).
 - **2026.6.3:** Released Kubric training and inference.
 - **2026.6.2:** Released TokenGS model weights on [HuggingFace](https://huggingface.co/jiaweir/tokengs).
